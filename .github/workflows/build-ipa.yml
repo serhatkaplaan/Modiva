@@ -30,6 +30,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Unzip project (repoda zip varsa)
+        run: |
+          if [ ! -f project.yml ]; then
+            ZIP=$(ls MODIVA*.zip *.zip 2>/dev/null | head -1)
+            [ -n "$ZIP" ] || { echo "::error::Repoda ne project.yml ne de zip var"; exit 1; }
+            echo "Aciliyor: $ZIP"
+            mkdir -p _unz && unzip -q "$ZIP" -d _unz -x "__MACOSX/*"
+            YML=$(find _unz -name project.yml -not -path "*/__MACOSX/*" | head -1)
+            [ -n "$YML" ] || { echo "::error::Zip icinde project.yml yok"; exit 1; }
+            rsync -a --exclude '.github' "$(dirname "$YML")"/ ./
+            rm -rf _unz
+          fi
+          ls
+
       - uses: maxim-lobanov/setup-xcode@v1
         with: { xcode-version: latest-stable }
 
@@ -38,7 +52,7 @@ jobs:
 
       - name: Write config (backend URL, Google IDs, Firebase plist)
         run: |
-          python3 tools/gen_strings.py
+          if [ -f tools/gen_strings.py ]; then python3 tools/gen_strings.py; else echo "::warning::tools/gen_strings.py yok, atlandi"; fi
           {
             [ -n "$BACKEND_HOST" ] && echo "BACKEND_BASE_URL = https:/\$()/$BACKEND_HOST"
             [ -n "$GOOGLE_CLIENT_ID" ] && echo "GOOGLE_CLIENT_ID = $GOOGLE_CLIENT_ID"

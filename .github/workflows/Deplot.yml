@@ -57,20 +57,33 @@ jobs:
         env:
           REQUIRE_APP_CHECK_INPUT: ${{ github.event.inputs.require_app_check }}
         run: |
+          fetch_ns() {
+            if ! npx wrangler kv namespace list > ns.out 2> ns.err; then
+              echo "::error::Cloudflare'e baglanilamadi (API token, hesap ID veya izin sorunu). Wrangler ciktisi:"
+              cat ns.err ns.out
+              exit 1
+            fi
+          }
           find_ns() {
-            npx wrangler kv namespace list 2>/dev/null | node -e '
-              let s=""; process.stdin.on("data",d=>s+=d).on("end",()=>{
-                const j=JSON.parse(s.slice(s.indexOf("["), s.lastIndexOf("]")+1));
-                const f=j.find(x=>x.title===process.argv[1]); console.log(f?f.id:"");
-              })' "modiva-api-$1"
+            node -e '
+              const s=require("fs").readFileSync("ns.out","utf8");
+              const a=s.indexOf("["), b=s.lastIndexOf("]");
+              if(a<0||b<0){ console.error("KV listesi okunamadi. Ham cikti:\n"+s+"\n"+require("fs").readFileSync("ns.err","utf8")); process.exit(2); }
+              const j=JSON.parse(s.slice(a,b+1));
+              const f=j.find(x=>x.title===process.argv[1]); console.log(f?f.id:"");' "modiva-api-$1"
           }
           ensure_ns() {
-            ID=$(find_ns "$1")
-            if [ -z "$ID" ]; then npx wrangler kv namespace create "$1" >/dev/null 2>&1 || true; ID=$(find_ns "$1"); fi
-            [ -n "$ID" ] || { echo "::error::KV namespace olusturulamadi: $1 (API token'da Workers KV Storage: Edit izni var mi?)"; exit 1; }
-            echo "$ID"
+            fetch_ns
+            NS_ID=$(find_ns "$1")
+            if [ -z "$NS_ID" ]; then
+              npx wrangler kv namespace create "$1" 2>&1 | tail -8 || true
+              fetch_ns
+              NS_ID=$(find_ns "$1")
+            fi
+            [ -n "$NS_ID" ] || { echo "::error::KV namespace olusturulamadi: $1"; exit 1; }
           }
-          RL=$(ensure_ns RATE_LIMIT); US=$(ensure_ns USER_STATE)
+          ensure_ns RATE_LIMIT; RL=$NS_ID
+          ensure_ns USER_STATE; US=$NS_ID
           RL="$RL" US="$US" REQ="${REQUIRE_APP_CHECK_INPUT:-false}" python3 - <<'PY'
           import os, re, plistlib
           p = plistlib.load(open("../MODIVA/Resources/GoogleService-Info.plist", "rb"))

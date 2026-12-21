@@ -1,0 +1,120 @@
+name: Deploy Backend
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_app_check:
+        description: "App Check zorunlu olsun mu? (sideload için false)"
+        default: "false"
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      ADMIN_USERNAME: ${{ secrets.ADMIN_USERNAME }}
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      PROVIDER_KEY_SECRET: ${{ secrets.PROVIDER_KEY_SECRET }}
+      ADMIN_SESSION_SECRET: ${{ secrets.ADMIN_SESSION_SECRET }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      REPLICATE_API_TOKEN: ${{ secrets.REPLICATE_API_TOKEN }}
+      WRANGLER_SEND_METRICS: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zip varsa ac (Backend klasoru repoda yoksa)
+        run: |
+          if [ ! -d Backend ]; then
+            ZIP=$(ls MODIVA*.zip *.zip 2>/dev/null | head -1)
+            [ -n "$ZIP" ] || { echo "::error::Repoda ne Backend ne de zip var"; exit 1; }
+            mkdir -p _unz && unzip -q "$ZIP" -d _unz -x "__MACOSX/*"
+            B=$(find _unz -type d -name Backend | head -1)
+            [ -n "$B" ] || { echo "::error::Zip icinde Backend yok"; exit 1; }
+            rsync -a --exclude '.github' "$(dirname "$B")"/ ./
+            rm -rf _unz
+          fi
+
+      - name: Secret kontrolu
+        run: |
+          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID ADMIN_USERNAME ADMIN_PASSWORD PROVIDER_KEY_SECRET; do
+            if [ -z "${!v}" ]; then echo "::error::Eksik secret: $v"; MISSING=1; fi
+          done
+          [ -z "$MISSING" ] || exit 1
+          [ ${#ADMIN_PASSWORD} -ge 12 ] || { echo "::error::ADMIN_PASSWORD en az 12 karakter olmali"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+
+      - name: Install
+        working-directory: Backend
+        run: npm install --no-audit --no-fund
+
+      - name: KV namespace + wrangler.toml
+        working-directory: Backend
+        env:
+          REQUIRE_APP_CHECK_INPUT: ${{ github.event.inputs.require_app_check }}
+        run: |
+          find_ns() {
+            npx wrangler kv namespace list 2>/dev/null | node -e '
+              let s=""; process.stdin.on("data",d=>s+=d).on("end",()=>{
+                const j=JSON.parse(s.slice(s.indexOf("["), s.lastIndexOf("]")+1));
+                const f=j.find(x=>x.title===process.argv[1]); console.log(f?f.id:"");
+              })' "modiva-api-$1"
+          }
+          ensure_ns() {
+            ID=$(find_ns "$1")
+            if [ -z "$ID" ]; then npx wrangler kv namespace create "$1" >/dev/null 2>&1 || true; ID=$(find_ns "$1"); fi
+            [ -n "$ID" ] || { echo "::error::KV namespace olusturulamadi: $1 (API token'da Workers KV Storage: Edit izni var mi?)"; exit 1; }
+            echo "$ID"
+          }
+          RL=$(ensure_ns RATE_LIMIT); US=$(ensure_ns USER_STATE)
+          RL="$RL" US="$US" REQ="${REQUIRE_APP_CHECK_INPUT:-false}" python3 - <<'PY'
+          import os, re, plistlib
+          p = plistlib.load(open("../MODIVA/Resources/GoogleService-Info.plist", "rb"))
+          s = open("wrangler.toml").read()
+          s = s.replace('id = "REPLACE_WITH_NAMESPACE_ID"', 'id = "' + os.environ["RL"] + '"', 1)
+          s = s.replace('id = "REPLACE_WITH_NAMESPACE_ID"', 'id = "' + os.environ["US"] + '"', 1)
+          s = re.sub(r'FIREBASE_PROJECT_ID = ".*"', 'FIREBASE_PROJECT_ID = "%s"' % p["PROJECT_ID"], s)
+          s = re.sub(r'FIREBASE_PROJECT_NUMBER = ".*"', 'FIREBASE_PROJECT_NUMBER = "%s"' % p["GCM_SENDER_ID"], s)
+          s = re.sub(r'REQUIRE_APP_CHECK = ".*"', 'REQUIRE_APP_CHECK = "%s"' % os.environ["REQ"], s)
+          open("wrangler.toml", "w").write(s)
+          PY
+          grep -E "FIREBASE_PROJECT|REQUIRE_APP_CHECK" wrangler.toml
+
+      - name: Deploy worker
+        working-directory: Backend
+        run: |
+          npx wrangler deploy 2>&1 | tee ../deploy.log
+          URL=$(grep -o 'https://[A-Za-z0-9._-]*workers\.dev' ../deploy.log | head -1)
+          [ -n "$URL" ] || { echo "::error::Worker URL'si bulunamadi (Cloudflare'de workers.dev alt alan adi olusturuldu mu?)"; exit 1; }
+          echo "WORKER_URL=$URL" >> "$GITHUB_ENV"
+
+      - name: Admin ve API secret'larini yukle
+        working-directory: Backend
+        run: |
+          OUT=$(node ../tools/gen_admin_hash.mjs "$ADMIN_PASSWORD")
+          export ADMIN_PASSWORD_HASH=$(echo "$OUT" | grep '^ADMIN_PASSWORD_HASH=' | cut -d= -f2-)
+          export GEN_SESSION=$(echo "$OUT" | grep '^ADMIN_SESSION_SECRET=' | cut -d= -f2-)
+          echo "::add-mask::$ADMIN_PASSWORD_HASH"; echo "::add-mask::$GEN_SESSION"
+          node -e '
+            const e=process.env, o={
+              ADMIN_USERNAME:e.ADMIN_USERNAME, ADMIN_PASSWORD_HASH:e.ADMIN_PASSWORD_HASH,
+              ADMIN_SESSION_SECRET:e.ADMIN_SESSION_SECRET||e.GEN_SESSION, PROVIDER_KEY_SECRET:e.PROVIDER_KEY_SECRET };
+            if(e.GEMINI_API_KEY) o.GEMINI_API_KEY=e.GEMINI_API_KEY;
+            if(e.REPLICATE_API_TOKEN) o.REPLICATE_API_TOKEN=e.REPLICATE_API_TOKEN;
+            require("fs").writeFileSync("secrets.json", JSON.stringify(o));'
+          npx wrangler secret bulk secrets.json
+          rm -f secrets.json
+
+      - name: Saglik kontrolu
+        run: |
+          sleep 5
+          curl -fsS "$WORKER_URL/health" && echo
+          HOST="${WORKER_URL#https://}"
+          echo "### Backend hazir" >> "$GITHUB_STEP_SUMMARY"
+          echo "GitHub secret **BACKEND_HOST** = \`$HOST\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::BACKEND_HOST secret'ina su degeri yaz: $HOST"
+          
